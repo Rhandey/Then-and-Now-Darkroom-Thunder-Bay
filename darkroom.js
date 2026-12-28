@@ -541,6 +541,14 @@ $('auto-align').onclick=()=>{
   if(!res.ok)throw Error('Couldn’t copy the sample.');
   return res.blob();
  }
+ function projectBlob(photo){
+  return photo.bytes instanceof ArrayBuffer ? new Blob([photo.bytes],{type:photo.type}) : photo.blob;
+ }
+ async function packPhoto(blob,name){
+  const bytes=await blob.arrayBuffer();
+  if(!bytes.byteLength||bytes.byteLength!==blob.size)throw Error('Photo could not be read');
+  return {name,type:blob.type,bytes};
+ }
  function buttonsState(){
   save.disabled=!both()||!!assist||pending;
   open.disabled=pending;
@@ -556,7 +564,7 @@ $('auto-align').onclick=()=>{
   const settings=getSettings();
   const record={...settings,id:isCurrent&&current?current:crypto.randomUUID(),updated:Date.now(),folder,isCopy:!!(isCurrent&&isProjectCopy)};
   try{
-   record.photos=await Promise.all(photoPair.map(async p=>({blob:await blobFor(p),name:p.name})));
+   record.photos=await Promise.all(photoPair.map(async p=>packPhoto(await blobFor(p),p.name)));
    await run('readwrite',s=>s.put(record));
    current=record.id;isProjectCopy=record.isCopy;source=photoPair;savedSettings=JSON.stringify(settings);say('Project saved on this device. Find it in Saved projects.');
   }catch{say('Couldn’t save the project on this device. You can still export your print.');}
@@ -584,8 +592,8 @@ $('auto-align').onclick=()=>{
      const seq=panes.map(p=>++loadSeq[p]);
      try{
       const restored=await Promise.all(r.photos.map(async p=>{
-       const url=URL.createObjectURL(p.blob);
-       try{return {...p,im:await sampleImage(url)};}finally{URL.revokeObjectURL(url);}
+       const blob=projectBlob(p),url=URL.createObjectURL(blob);
+       try{return {name:p.name,blob,im:await sampleImage(url)};}finally{URL.revokeObjectURL(url);}
       }));
       if(panes.some((p,i)=>loadSeq[p]!==seq[i])){msg('Another photo was opened. Try again.');return;}
       cancelAssist(true);
@@ -624,7 +632,7 @@ $('auto-align').onclick=()=>{
     actions.append(restore,copy,remove);
     const info=document.createElement('div');info.className='project-info';info.append(h,date,actions);
     const mat=document.createElement('div');mat.className='project-thumb';mat.setAttribute('aria-hidden','true');
-    const then=r.photos[0]?.blob;
+    const then=r.photos[0]&&projectBlob(r.photos[0]);
     if(then instanceof Blob&&then.size){
      const im=new Image();im.alt='';im.loading='lazy';im.decoding='async';
      const url=URL.createObjectURL(then);thumbURLs.add(url);
@@ -643,7 +651,7 @@ $('auto-align').onclick=()=>{
  const backupPicker=Object.assign(document.createElement('input'),{type:'file',id:'project-backup-file',hidden:true});
  const backupTools=document.createElement('div');backupTools.className='choice';
  const backupHint=document.createElement('p');backupHint.className='helper';
- backupHint.textContent='Back up after editing. Keep the file in iCloud Drive to use it on another device. Restoring never replaces a saved project.';
+ backupHint.textContent='Back up after editing. Keep the file in iCloud Drive to use it on another device. Restoring keeps your edits and can repair missing photos from a matching backup.';
  saveBackup.hidden=true;backupTools.append(makeBackup,saveBackup,restoreBackup);
  dialog.insertBefore(backupTools,$('project-list'));dialog.insertBefore(backupHint,$('project-list'));dialog.append(backupPicker);
  let backupFile=null;
@@ -662,16 +670,18 @@ $('auto-align').onclick=()=>{
  function staged(file){
   backupFile=file;saveBackup.hidden=!file;
  }
- function makeBackupFile(records){
+ async function makeBackupFile(records){
   const payload=[];
-  const info=records.map(r=>{
+  const info=await Promise.all(records.map(async r=>{
    if(!validRecord(r))throw Error('A saved project could not be read. No backup was created.');
-   return {...cleanRecord(r),photos:r.photos.map(p=>{
-    if(!(p.blob instanceof Blob)||!p.blob.size||!validText(p.name,2048))throw Error('A saved photo could not be read. No backup was created.');
-    payload.push(p.blob);
-    return {name:p.name,type:p.blob.type,size:p.blob.size};
-   })};
-  });
+   return {...cleanRecord(r),photos:await Promise.all(r.photos.map(async p=>{
+    const blob=projectBlob(p);
+    if(!(blob instanceof Blob)||!blob.size||!validText(p.name,2048))throw Error('A saved photo could not be read. No backup was created.');
+    const packed=await packPhoto(blob,p.name);
+    return {name:p.name,type:packed.type,size:packed.bytes.byteLength,bytes:packed.bytes};
+   }))};
+  }));
+  for(const r of info)for(const p of r.photos){payload.push(p.bytes);delete p.bytes;}
   const header=new TextEncoder().encode(JSON.stringify({records:info}));
   if(header.length>maxHeader)throw Error('There are too many project details for one backup.');
   const len=new ArrayBuffer(4);new DataView(len).setUint32(0,header.length);
@@ -706,19 +716,52 @@ $('auto-align').onclick=()=>{
    try{const image=await sampleImage(url);if(!image.naturalWidth||!image.naturalHeight)throw invalid();}
    catch{throw Error('A photo in this backup couldn’t be opened here. No projects were changed.');}
    finally{URL.revokeObjectURL(url);}
+   Object.assign(p,await packPhoto(p.blob,p.name));
+   delete p.blob;
   }
   return records;
  }
+ function sameProjectBackup(a,b){
+  return a.updated===b.updated&&a.photos?.length===b.photos.length&&a.photos.every((p,i)=>{
+   const q=b.photos[i];
+   return p.name===q.name&&(p.bytes?.byteLength||p.blob?.size)===q.bytes.byteLength&&(p.type??p.blob?.type)===q.type;
+  });
+ }
  async function addMissing(records){
+  const incoming=new Map(records.map(r=>[r.id,r])),repairs=new Map();
+  for(const old of await run('readonly',s=>s.getAll())){
+   const fresh=incoming.get(old.id);
+   if(!fresh||!sameProjectBackup(old,fresh))continue;
+   const fields=[];
+   for(const [i,p] of old.photos.entries()){
+    if(!(p.blob instanceof Blob))continue;
+    try{
+     const a=new Uint8Array(await p.blob.arrayBuffer()),b=new Uint8Array(fresh.photos[i].bytes);
+     if(a.length!==p.blob.size||a.every((byte,j)=>byte===b[j]))fields.push(i);
+    }
+    catch{fields.push(i);}
+   }
+   if(fields.length)repairs.set(old.id,fields);
+  }
   const conn=await db();
   try{return await new Promise((ok,no)=>{
    const tx=conn.transaction('projects','readwrite'), store=tx.objectStore('projects');
-   let added=0;
-   tx.oncomplete=()=>ok(added);
+   let added=0,repaired=0;
+   tx.oncomplete=()=>ok({added,repaired});
    tx.onabort=()=>no(tx.error||Error('Restore was interrupted. No projects were changed.'));
    for(const record of records){
-    const req=store.getKey(record.id);
-    req.onsuccess=()=>{if(req.result===undefined){store.add(record);added++;}};
+    const req=store.get(record.id);
+    req.onsuccess=()=>{
+     const old=req.result;
+     if(!old){store.add(record);added++;return;}
+     const fields=repairs.get(record.id);
+     if(!fields||!sameProjectBackup(old,record))return;
+     const targets=fields.filter(i=>old.photos[i].blob instanceof Blob);
+     if(targets.length){
+      for(const i of targets)old.photos[i]=record.photos[i];
+      store.put(old);repaired++;
+     }
+    };
    }
   });}finally{conn.close();}
  }
@@ -734,7 +777,7 @@ $('auto-align').onclick=()=>{
   try{
    const records=await run('readonly',s=>s.getAll());
    if(!records.length){msg('No saved projects to back up yet.');return;}
-   const file=makeBackupFile(records);
+   const file=await makeBackupFile(records);
    staged(file);msg('Backup ready. Tap Save backup to Files and choose a folder.');saveBackup.focus();
   }catch(e){msg(e?.message||'Couldn’t prepare a backup.');}
   finally{pending=false;buttonsState();}
@@ -755,10 +798,10 @@ $('auto-align').onclick=()=>{
   let records;
   try{
    records=await readBackup(file);
-   const added=await addMissing(records);
+   const {added,repaired}=await addMissing(records);
    if(dialog.open)await list();
-   const skipped=records.length-added;
-   const result=added+' '+(added===1?'project':'projects')+' restored.'+(skipped?' '+skipped+' already saved and left unchanged.':'');
+   const skipped=records.length-added-repaired;
+   const result=added+' '+(added===1?'project':'projects')+' restored.'+(repaired?' '+repaired+' repaired.':'')+(skipped?' '+skipped+' already saved and left unchanged.':'');
    if(dialog.open)msg(result);else say(result);
   }catch(e){
    const notice=records?'Couldn’t restore this backup. No existing projects were changed.':e?.message||'Couldn’t read this backup.';
